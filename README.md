@@ -13,6 +13,16 @@
 - **仿真平台**：Webots
 - **编程语言**：C
 
+## 演示视频
+
+<div align="center">
+
+[<img src="http://i0.hdslb.com/bfs/archive/4265587323d4fdec055e24a77fc72f2706ee166e.jpg" width="480" alt="演示视频">](https://www.bilibili.com/video/BV1fV4y187Sp/)
+
+点击封面图跳转 B 站观看完整演示视频
+
+</div>
+
 ## 硬件架构
 
 ```
