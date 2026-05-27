@@ -1,13 +1,16 @@
-# 马术四足机器人 —— ROBOCON 2023
+# 并联腿四足机器人 —— ROBOCON 2023 马术赛
 
 ## 项目简介
 
-本项目为 **2023 年全国大学生机器人大赛 (ROBOCON)** 参赛作品，设计并制作一台四足仿生机器人，通过有限状态机 (FSM) 与虚拟模型控制 (VMC) 实现多种运动步态，由 SBUS 遥控器操控完成竞速、跳跃等马术比赛任务。
+本项目为 **2023 年全国大学生机器人大赛 (ROBOCON) 马术赛** 参赛作品，设计并制作一台并联腿四足仿生机器人。通过摆线足端轨迹规划与运动学逆解实现位置控制，具备行走、转向、对角步态 (trot) 及多种跳跃步态，完成双木桥、跷跷板、高栏、楼梯等越障任务。
+
+**获奖**：障碍赛三等奖 (34/60)、竞速赛三等奖 (30/60)
 
 - **主控芯片**：STM32F407IGHx (Cortex-M4, 168MHz)
 - **开发环境**：STM32CubeMX + GCC ARM
 - **构建系统**：Makefile
 - **固件库**：HAL 库
+- **仿真平台**：Webots
 - **编程语言**：C
 
 ## 硬件架构
@@ -17,12 +20,12 @@
 │                  STM32F407IGHx                        │
 │                                                       │
 │  ┌──────────┐ ┌──────────┐ ┌──────────────────────┐ │
-│  │ CAN1/2   │ │ USART1/3/6│ │ TIM2/3 (PWM基时)    │ │
-│  │ 8×HT03电机│ │ 串口/遥控 │ │ 定时器               │ │
+│  │ CAN1/2   │ │ USART1/3/6│ │ TIM2/3               │ │
+│  │ 8×HT03电机│ │ 串口/遥控 │ │ PWM / 全局时基        │ │
 │  └──────────┘ └──────────┘ └──────────────────────┘ │
 │  ┌──────────┐ ┌──────────┐ ┌──────────────────────┐ │
-│  │ DMA      │ │ GPIO     │ │ 168MHz PLL           │ │
-│  │ 数据传输  │ │ 外部中断  │ │ HSE + PLL            │ │
+│  │ DMA      │ │ GPIO     │ │ HSE+PLL 168MHz        │ │
+│  │ 数据传输  │ │ 外部中断  │ │ 系统时钟              │ │
 │  └──────────┘ └──────────┘ └──────────────────────┘ │
 └─────────────────────────────────────────────────────┘
 ```
@@ -31,15 +34,29 @@
 
 | 外设 | 型号/协议 | 功能 |
 |------|----------|------|
-| 关节电机 | HT03 ×8 | CAN 总线控制，每个半腿 1 个，共 4 条腿 |
+| 关节电机 | HT03 ×8 | CAN 总线控制，每条腿 2 个（髋、膝），共 4 条腿 |
 | 遥控器 | SBUS 协议 | 16 通道遥控，控制步态切换与运动参数 |
-| 串口 | USART1 | 调试打印输出 |
+| 调试串口 | USART1 | 状态打印与参数输出 |
 
-### 机械结构
+### 并联腿结构
 
-- **四足构型**：每条腿 2 自由度（髋关节 + 膝关节），共 8 个 HT03 无刷电机
-- **腿参数**：L1 = 150mm（大腿），L2 = 300mm（小腿），L3 = 330mm（足端）
-- **电机通信**：CAN 总线，CAN1 (ID 3-6)、CAN2 (ID 1,2,7,8)
+每条腿采用五杆并联机构，由前后两个电机协同驱动足端在平面内运动：
+
+```
+    前电机 (motorF)          后电机 (motorB)
+         O                        O
+          \ L1                 L1 /
+           \                    /
+            O────── L3 ────────O      ← L3: 前后电机间距
+           /                    \
+          / L2                 L2 \
+         O────────────────────────O
+              足端 (x, z)
+```
+
+- **大腿** L1 = 150mm，**小腿** L2 = 300mm，**电机间距** L3 = 330mm
+- 8 个 HT03 无刷电机，CAN 总线分布式控制
+- CAN1 (ID 3-6) + CAN2 (ID 1,2,7,8)
 
 ## 软件架构
 
@@ -51,9 +68,8 @@
 ├──────────────────────────────────────────┤
 │              运动控制层                     │
 │   Dog: 四足协调 / 相位计算 / 步态规划       │
-│   Leg: 单腿摆线轨迹 / 关节角度控制          │
-│   VMC: 虚拟模型控制 / 运动学正逆解          │
-│        Jacobian矩阵 / 力-力矩映射           │
+│   Leg: 摆线足端轨迹 / 关节角度控制          │
+│   运动学层: 正逆解 / Jacobian / 力前馈      │
 ├──────────────────────────────────────────┤
 │              驱动层                        │
 │   HT03_Driver: CAN电机位置/速度/力矩控制    │
@@ -68,107 +84,156 @@
 ### 目录结构
 
 ```
-├── Core/                        # CubeMX 生成的外设初始化
+├── Core/                        # CubeMX 外设初始化
 │   ├── Inc/                     # can.h, tim.h, usart.h, gpio.h, dma.h
-│   └── Src/                     # main.c, 外设配置, 中断服务函数
+│   └── Src/                     # main.c, 外设配置, 中断服务
 ├── Dog/
 │   ├── Inc/                     # Dog.h, Leg.h, Global.h, vmc.h, Remote.h
 │   └── Src/                     # Dog.c, Leg.c, vmc.c, Remote.c
 ├── FSM/
-│   ├── Inc/                     # FSM.h, 各状态头文件
-│   └── Src/                     # FSM.c, 14 个状态实现
+│   ├── Inc/                     # FSM.h + 14 个状态头文件
+│   └── Src/                     # FSM.c + 14 个状态实现
 ├── BSP/
 │   ├── BSP.c/h                  # 外设中断回调绑定框架
 │   ├── HT03_Driver.c/h          # HT03 电机 CAN 驱动
 │   └── SBUS.c/h                 # SBUS 遥控协议
 ├── Tools/
 │   └── myMath.c/h               # 数学工具库
-├── Drivers/                     # STM32F4 HAL 库 + CMSIS
+├── Drivers/                     # STM32F4 HAL + CMSIS
 ├── doc/                         # 设计文档 (mind.drawio)
-├── Makefile                     # GCC ARM 编译脚本
+├── Makefile                     # ARM GCC 编译脚本
 ├── STM32F407IGHx_FLASH.ld      # 链接脚本
 ├── startup_stm32f407xx.s       # 启动文件
-└── Dog.ioc                      # CubeMX 工程配置
+└── Dog.ioc                      # CubeMX 配置
 ```
 
 ## 控制算法
 
-### 虚拟模型控制 (VMC)
+### 1. 摆线足端轨迹规划
 
-每条腿采用 2 自由度平面模型，通过 Jacobian 矩阵实现工作空间与关节空间的映射：
+采用复合摆线方程生成平滑的足端运动轨迹，分为支撑相 (Stance) 与摆动相 (Swing)。算法使用 MATLAB 验证轨迹曲线正确性。
 
+**原始摆线方程**：
 ```
-        髋关节 (α)
-         \
-          \  L1 (大腿)
-           \
-            O─── 膝关节 (β)
-             \
-              \  L2 (小腿)
-               \
-                O  足端 (x, z)
+x = a(θ − sinθ)
+y = a(1 − cosθ)
+θ ∈ [0, 2π]
 ```
 
-- **正运动学**：由关节角度 (α, β) 计算足端位置 (x, z)
-- **逆运动学**：由目标足端位置 (x, z) 反算关节角度
-- **Jacobian 矩阵**：映射关节角速度 ↔ 足端线速度
-- **力映射**：足端接触力 ↔ 关节力矩
+**经处理后的足端轨迹方程**：
+```
+            S
+x(σ) = S · (σ - sin(2πσ) / 2π) + x_s
+            h
+z(σ) = h · (1 - cos(2πσ)) / 2 + z_s
+```
+
+参数说明：
+| 参数 | 含义 |
+|------|------|
+| σ = 2πt / (λ·T_s) | 归一化相位，0 < t < λ·T_s |
+| x_s, z_s | 足端当前起点位置 |
+| x_f | 足端期望落足点，步长 S = x_f - x_s |
+| T_s | 步态周期 |
+| λ | 支撑相占空比 |
+| h | 摆线高度，h = (x_f − x_s) / π |
+| t | 离散时刻点 |
 
 ```c
-// 逆运动学求解
-void state_inv_solution(VMC_t *in, float x, float z, float *sita1, float *sita2);
+// 支撑相：足端着地，向后推离
+x = leg->S * (sinf(p) / _2PI - global.phase[leg->ID] + 0.5f);
+z = -2 * leg->H2 * (phase - sinf(2*p) / _4PI) - global.height;
 
-// 关节角速度到足端速度
-void cal_omega(VMC_t *in, float Vx, float Vz, float *alphaW, float *betaW);
-
-// 足端力到关节力矩
-void cal_torque(VMC_t *in, float forceX, float forceZ, float *torqueX, float *torqueZ);
+// 摆动相：足端离地，向前画弧
+x = leg->S * (global.phase[leg->ID] - sinf(p) / _2PI - 0.5f);
+z = 2 * leg->H * (phase - sinf(2*p) / _4PI) - global.height;
 ```
 
-### 摆线足端轨迹
+### 2. 运动学逆解
 
-采用**摆线方程**生成平滑的足端运动轨迹，分为支撑相 (Stance) 与摆动相 (Swing)：
+以关节电机为原点建立坐标系，将足端轨迹离散点通过几何法求解关节角度：
 
 ```
-足端轨迹（侧面视图）：
-          ___             ← 摆动相 (swing)：足端离地画弧
-         /   \
-        /     \
-______ /       \______   ← 支撑相 (stance)：足端着地推离
-
-← 身体前进方向
+已知：足端坐标 (x, z)，结构参数 L1, L2, L3
+求解：前电机角度 sita1，后电机角度 sita2
 ```
 
-- **步态参数**：周期 (period)、支撑比 (stanceRatio)、步高 (H)、步长 (S)
-- **Trot 对角步态**：对角腿同相 (0-2, 1-3)，占空比 55%
+**求解步骤**：
 
-### 有限状态机 (FSM)
+```
+1. 计算虚拟腿方向角：
+   φ = atan2(-z, x)
 
-14 种运动状态，遥控器切换：
+2. 计算虚拟腿长（足端到坐标原点）：
+   OD = √(x² + z²)
 
-| 状态 | 功能 |
-|------|------|
-| PASSIVE (1) | 阻尼模式，电机无力矩 |
-| FALL (2) | 卧倒姿态 |
-| FIXEDSTAND (3) | 固定站立 |
-| FREESTAND (4) | 自由站立（柔顺） |
-| TROTING (5) | 对角小跑步态 |
-| WALKING (6) | 行走步态 |
-| JUMP / JUMP2 (7-8) | 原地跳跃 |
-| JUMPL / JUMPL2 (9-10) | 左倾跳跃 |
-| JUMPR / JUMPR2 (11-12) | 右倾跳跃 |
-| catJUMP / catJUMP2 (13-14) | 猫跳（蓄力爆发跳跃） |
+3. 通过余弦定理求解中间角：
+   ∠OBD = arccos((L1² + L3² - OD²) / (2·L1·L3))
+   OC   = √(L1² + L2² - 2·L1·L2·cos∠OBD)
+   ∠BOC = arccos((L1² + OC² - L2²) / (2·L1·OC))
+   ∠COD = arccos((OC² + OD² - (L3-L2)²) / (2·OC·OD))
+
+4. 得到关节角度：
+   sita1 = φ - ∠COD - ∠BOC
+   sita2 = φ - ∠COD + ∠BOC
+```
+
+### 3. Webots 仿真验证
+
+使用 Webots 机器人仿真平台搭建四足机器人模型，编写控制器代码：
+- 验证摆线轨迹 + 运动学逆解的位置控制算法正确性
+- 测试 trot 对角步态、原地转向、跳跃等步态
+- 模拟双木桥、跷跷板、高栏、楼梯等越障场景
+
+### 4. 步态相位控制
+
+通过相位分配实现不同步态，以 Trot 对角步态为例：
+
+| 腿编号 | 相位偏移 | 触地时序 |
+|--------|---------|---------|
+| 腿 0 (左前) | 0.5 | ████░░░░ |
+| 腿 1 (右前) | 0.0 | ░░░░████ |
+| 腿 2 (左后) | 0.5 | ████░░░░ |
+| 腿 3 (右后) | 0.0 | ░░░░████ |
+
+对角腿 (0-2, 1-3) 同相运动，支撑比 55%。
+
+## 有限状态机 (FSM)
+
+14 种运动状态，遥控器实时切换：
+
+| 状态 | 功能 | 应用场景 |
+|------|------|---------|
+| PASSIVE | 阻尼模式，无力矩 | 初始/安全状态 |
+| FALL | 卧倒姿态 | 低姿待命 |
+| FIXEDSTAND | 固定站立 | 调试校准 |
+| FREESTAND | 自由站立（柔顺） | 弹性支撑 |
+| TROTING | 对角小跑步态 | 平地竞速 |
+| WALKING | 行走步态 | 慢速通过狭窄障碍 |
+| JUMP / JUMP2 | 原地跳跃 | 原地测试 |
+| JUMPL / JUMPL2 | 左倾跳跃 | 偏左越障 |
+| JUMPR / JUMPR2 | 右倾跳跃 | 偏右越障 |
+| catJUMP / catJUMP2 | 猫跳（蓄力爆发） | 跨越跷跷板/高栏 |
 
 ```c
 typedef struct {
-    FSMMode_e mode;
-    FSMState_e currentState;
-    FSMState_e nextState;
-    void (*enter)(void);  // 进入状态回调
-    void (*run)(void);    // 执行状态回调
-    void (*exit)(void);   // 退出状态回调
+    FSMMode_e mode;           // NORMAL / CHANGE
+    FSMState_e currentState;  // 当前状态
+    FSMState_e nextState;     // 下一状态
+    void (*enter)(void);      // 进入回调
+    void (*run)(void);        // 运行回调
+    void (*exit)(void);       // 退出回调
 } FSM_t;
 ```
+
+## 越障策略
+
+| 障碍 | 策略 |
+|------|------|
+| 双木桥 | WALKING 低速步态，降低步高，减小步长，精确落足 |
+| 跷跷板 | catJUMP 爆发跳跃跨越，缩短触地时间 |
+| 高栏 | JUMP 步态，增大步高 H，抬高足端越过障碍 |
+| 楼梯 | 增大步高 + 前倾角，逐级登台阶 |
 
 ## 快速开始
 
@@ -176,22 +241,17 @@ typedef struct {
 
 - **编译器**：ARM GNU Toolchain (`arm-none-eabi-gcc`)
 - **构建**：make
-- **烧录工具**：ST-Link / J-Link + OpenOCD
-- **CubeMX**：STM32CubeMX 6.x（修改外设配置）
+- **烧录**：ST-Link / J-Link + OpenOCD
+- **仿真**：Webots R2023a+
+- **CubeMX**：STM32CubeMX 6.x
 
 ### 编译与烧录
 
 ```bash
-# 编译
 cd Dog
 make clean
-make
-
-# 烧录 (ST-Link)
-make flash
-
-# 烧录 (OpenOCD)
-openocd -f interface/stlink.cfg -f target/stm32f4x.cfg -c "program build/Dog.elf verify reset exit"
+make          # 编译
+make flash    # 烧录 (需配置 OpenOCD)
 ```
 
 ### 硬件接线
@@ -200,26 +260,24 @@ openocd -f interface/stlink.cfg -f target/stm32f4x.cfg -c "program build/Dog.elf
 |-----------|------|---------|
 | CAN1 | PD0/PD1 | HT03 电机 #3, #4, #5, #6 |
 | CAN2 | PB5/PB6 | HT03 电机 #1, #2, #7, #8 |
-| USART1 | PA9/PA10 | 调试串口 (PRINT_UART) |
+| USART1 | PA9/PA10 | 调试串口 |
 | USART3 | PB10/PB11 | SBUS 遥控接收机 (100kbps, 9-bit) |
-| USART6 | PC6/PC7 | 预留串口 |
-| TIM2 | — | 全局时间基准定时器 |
+| USART6 | PC6/PC7 | 预留 |
 
 ### 遥控操作
 
-SBUS 遥控器 16 通道：
-- 左摇杆：步频/周期调节 (throttle)
+- 左摇杆：步频调节 (throttle)
 - 右摇杆：身体高度 + 前倾角
 - 开关/拨轮：步态切换 (FSM 状态机)
 
 ## 团队贡献
 
-本项目由 ROBOCON 参赛团队协作完成，涵盖机械结构设计、嵌入式软件开发、运动控制算法及调试优化。
+本项目由 ROBOCON 参赛团队协作完成，涵盖并联腿机械设计、嵌入式软件、运动学算法、Webots 仿真验证及实物调试。
 
 ## 许可证
 
-本项目仅用于学术竞赛与学习交流目的。
+仅用于学术竞赛与学习交流。
 
 ---
 
-*比赛时间：2023 年 · 全国大学生机器人大赛 ROBOCON*
+*比赛时间：2023 年 · 全国大学生机器人大赛 ROBOCON 马术赛*
